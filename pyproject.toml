@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "servesim"
+version = "0.1.0"
+description = "Discrete-event simulator for LLM inference-server scheduling, calibrated on a real model"
+requires-python = ">=3.9"
+dependencies = ["numpy>=1.22", "scipy>=1.8", "matplotlib>=3.5"]
+
+[project.optional-dependencies]
+hf = ["torch", "transformers"]
+dev = ["pytest"]
+
+[project.scripts]
+servesim = "servesim.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["servesim*"]

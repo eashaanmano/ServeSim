@@ -6,6 +6,8 @@ requests and the KV cache, which (request, tokens) pairs run in the next step?
   static     - HF-generate style: fill a batch, run it to completion, pad everything.
   fcfs       - continuous (iteration-level) batching, vLLM-v0 style: a step is either
                all-prefill (new requests, decodes stall) or all-decode.
+  chunked    - Sarathi / vLLM chunked prefill: decodes first, then prefill chunks fill a
+               fixed token budget, so a long prompt never stalls running decodes.
 """
 from __future__ import annotations
 
@@ -20,11 +22,14 @@ class Scheduler:
     name = "base"
 
     def __init__(self, kv: KVCacheBase, max_batch: int = 64, token_budget: int = 4096,
+                 chunked: bool = False, chunk_budget: int = 512,
                  preempt_mode: str = "recompute",
                  watermark: float = 0.01):
         self.kv = kv
         self.max_batch = max_batch
         self.token_budget = token_budget
+        self.chunked = chunked
+        self.chunk_budget = chunk_budget
         self.preempt_mode = preempt_mode
         self.watermark_tokens = int(watermark * kv.capacity_tokens)
         self.waiting: List[Request] = []
@@ -90,7 +95,7 @@ class Scheduler:
     def schedule(self, now: float) -> StepPlan:
         plan = StepPlan()
         self._swap_in(plan)
-        return self._schedule_v0(now, plan)
+        return self._schedule_chunked(now, plan) if self.chunked else self._schedule_v0(now, plan)
 
     def _swap_in(self, plan: StepPlan):
         while self.swapped and len(self.running) < self.max_batch:
@@ -136,6 +141,39 @@ class Scheduler:
             if self._grow_or_preempt(r, r.prefilled + 1, plan, protected):
                 protected.add(r.rid)
         plan.items.extend(StepItem(r, 1, r.prefilled) for r in self.running)
+        return plan
+
+    def _schedule_chunked(self, now: float, plan: StepPlan) -> StepPlan:
+        budget = self.chunk_budget
+        protected = set()
+        # 1) running requests first: decodes, then any partially prefilled prompts
+        granted = []
+        for r in sorted(self.running, key=lambda r: r.in_prefill):
+            if r not in self.running or budget <= 0:
+                continue
+            n = min(r.to_feed, budget)
+            if self._grow_or_preempt(r, r.prefilled + n, plan, protected):
+                protected.add(r.rid)
+                granted.append((r, n))
+                budget -= n
+        plan.items.extend(StepItem(r, n, r.prefilled) for r, n in granted)
+        # 2) new requests take leftover budget as chunks
+        if self.waiting and not self.swapped and budget > 0:
+            self.waiting.sort(key=lambda r: self._key(r, now))
+            for r in list(self.waiting):
+                if budget <= 0 or len(self.running) >= self.max_batch:
+                    break
+                hit = self.kv.prefix_hit_tokens(r)
+                first = min(r.known_tokens - min(hit, r.known_tokens - 1), budget)
+                if not self._fits(r, min(hit, r.known_tokens - 1) + first):
+                    break
+                self.waiting.remove(r)
+                self._admit(r, now)
+                n = min(r.to_feed, budget)
+                assert self.kv.grow(r, r.prefilled + n)
+                plan.items.append(StepItem(r, n, r.prefilled))
+                budget -= n
+                self.running.append(r)
         return plan
 
     # ---------------------------------------------------------------- engine callbacks
@@ -195,18 +233,18 @@ class StaticScheduler(Scheduler):
             self.batch = []
 
 
-POLICIES = ["static", "fcfs"]
+POLICIES = ["static", "fcfs", "chunked"]
 
 
 def make_scheduler(spec: str, kv: KVCacheBase, **kw) -> Scheduler:
-    """spec examples: 'fcfs', 'static'."""
+    """spec examples: 'fcfs', 'chunked', 'static'."""
     parts = set(spec.split("+"))
     if "static" in parts:
         s = StaticScheduler(kv, **kw)
         s.name = spec
         return s
-    if parts != {"fcfs"}:
+    if not parts <= {"fcfs", "chunked"}:
         raise ValueError(f"unknown policy {spec}")
-    s = Scheduler(kv, **kw)
+    s = Scheduler(kv, chunked="chunked" in parts, **kw)
     s.name = spec
     return s

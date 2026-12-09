@@ -8,6 +8,11 @@ requests and the KV cache, which (request, tokens) pairs run in the next step?
                all-prefill (new requests, decodes stall) or all-decode.
   chunked    - Sarathi / vLLM chunked prefill: decodes first, then prefill chunks fill a
                fixed token budget, so a long prompt never stalls running decodes.
+  sjf        - continuous batching, waiting queue ordered by *predicted* output length.
+  prefix     - continuous batching, waiting queue ordered so requests whose prefix is
+               already cached go first (higher hit rate, less recompute).
+
+Policies compose: "sjf+chunked", "prefix+chunked".
 """
 from __future__ import annotations
 
@@ -22,15 +27,17 @@ class Scheduler:
     name = "base"
 
     def __init__(self, kv: KVCacheBase, max_batch: int = 64, token_budget: int = 4096,
-                 chunked: bool = False, chunk_budget: int = 512,
-                 preempt_mode: str = "recompute",
+                 chunked: bool = False, chunk_budget: int = 512, order: str = "fcfs",
+                 preempt_mode: str = "recompute", sjf_aging: float = 0.0,
                  watermark: float = 0.01):
         self.kv = kv
         self.max_batch = max_batch
         self.token_budget = token_budget
         self.chunked = chunked
         self.chunk_budget = chunk_budget
+        self.order = order
         self.preempt_mode = preempt_mode
+        self.sjf_aging = sjf_aging
         self.watermark_tokens = int(watermark * kv.capacity_tokens)
         self.waiting: List[Request] = []
         self.running: List[Request] = []
@@ -40,6 +47,12 @@ class Scheduler:
 
     # ---------------------------------------------------------------- queue order
     def _key(self, r: Request, now: float):
+        if self.order == "sjf":
+            pred = r.predicted_output_len if r.predicted_output_len is not None else r.output_len
+            remaining = max(pred - r.generated, 1.0)
+            return (remaining - self.sjf_aging * (now - r.arrival), r.arrival)
+        if self.order == "prefix":
+            return (-self.kv.prefix_hit_tokens(r), r.prefix_id if r.prefix_id is not None else 1 << 30, r.arrival)
         return (r.arrival, r.rid)
 
     def add(self, r: Request):
@@ -233,18 +246,17 @@ class StaticScheduler(Scheduler):
             self.batch = []
 
 
-POLICIES = ["static", "fcfs", "chunked"]
+POLICIES = ["static", "fcfs", "chunked", "sjf", "prefix"]
 
 
 def make_scheduler(spec: str, kv: KVCacheBase, **kw) -> Scheduler:
-    """spec examples: 'fcfs', 'chunked', 'static'."""
+    """spec examples: 'fcfs', 'chunked', 'sjf', 'prefix', 'sjf+chunked', 'static'."""
     parts = set(spec.split("+"))
     if "static" in parts:
         s = StaticScheduler(kv, **kw)
         s.name = spec
         return s
-    if not parts <= {"fcfs", "chunked"}:
-        raise ValueError(f"unknown policy {spec}")
-    s = Scheduler(kv, chunked="chunked" in parts, **kw)
+    order = "sjf" if "sjf" in parts else "prefix" if "prefix" in parts else "fcfs"
+    s = Scheduler(kv, chunked="chunked" in parts, order=order, **kw)
     s.name = spec
     return s

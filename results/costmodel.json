@@ -1,0 +1,58 @@
+{
+  "features": [
+    "intercept",
+    "n_seqs",
+    "prefill_tokens",
+    "decode_tokens",
+    "prefill_attn",
+    "decode_kv_read"
+  ],
+  "coef": [
+    0.002125320169811404,
+    0.0,
+    7.215972501652689e-05,
+    0.0,
+    4.873315694913388e-07,
+    7.192786356143899e-06
+  ],
+  "swap_seconds_per_token": 1.2288e-06,
+  "meta": {
+    "fit_mape": 17.285171887060088,
+    "interp_mape": 27.34870401519042,
+    "interp_by_kind": {
+      "chunk": 26.61017774991109,
+      "decode": 29.782221936894356,
+      "mixed": 34.74236423860266,
+      "prefill": 18.044912199693943
+    },
+    "interp_worst": {
+      "kind": "decode",
+      "cfg": [
+        24,
+        128
+      ],
+      "measured_ms": 13.201933000004829,
+      "predicted_ms": 24.394186728432917
+    },
+    "extrap_mape": 23.904893166566982,
+    "extrap_by_kind": {
+      "chunk": 2.968527428993186,
+      "decode": 33.023206464706064,
+      "mixed": 0.00896206755949204,
+      "prefill": 32.643571637649
+    },
+    "extrap_worst": {
+      "kind": "decode",
+      "cfg": [
+        48,
+        512
+      ],
+      "measured_ms": 308.9794040000129,
+      "predicted_ms": 179.24049140349877
+    },
+    "backend": "numpy",
+    "params": 8650752,
+    "d_model": 384,
+    "n_layers": 4
+  }
+}
